@@ -1,315 +1,303 @@
-// LogsPanel.js
-import React, { useState, useEffect } from 'react';
+// src/components/LogsPanel.js
+// Minimal logs UI + AI Memory viewer (debug) as requested.
+
+import { useMemo, useState } from 'react';
 import {
-  View,
+  Alert,
+  Modal,
+  Pressable,
+  ScrollView,
   Text,
   TextInput,
   TouchableOpacity,
-  FlatList,
-  StyleSheet,
-  Alert,
+  View,
 } from 'react-native';
-import AsyncStorage from '@react-native-async-storage/async-storage';
+import AIMemoryDebugModal from './AIMemoryDebugModal';
 
-const STORAGE_KEY = 'you2_logs';
-
-export default function LogsPanel() {
-  const [logs, setLogs] = useState([]);
-  const [showEditor, setShowEditor] = useState(false);
-  const [title, setTitle] = useState('');
-  const [body, setBody] = useState('');
-  const [editingIndex, setEditingIndex] = useState(null);
-
-  useEffect(() => {
-    loadLogs();
-  }, []);
-
-  async function loadLogs() {
-    try {
-      const raw = await AsyncStorage.getItem(STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          setLogs(parsed);
-        }
-      }
-    } catch (e) {
-      console.log('Failed to load logs', e);
-    }
+function formatTime(ts) {
+  try {
+    const d = new Date(ts);
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    return `${hh}:${mm}`;
+  } catch {
+    return '';
   }
+}
 
-  async function saveLogs(next) {
-    setLogs(next);
-    try {
-      await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-    } catch (e) {
-      console.log('Failed to save logs', e);
-    }
-  }
+export default function LogsPanel({ logs, appendLog, setLogs, activeThreadId = 'main' }) {
+  const [text, setText] = useState('');
+  const [cat, setCat] = useState('');
+  const [showMemory, setShowMemory] = useState(false);
+  const [editOpen, setEditOpen] = useState(false);
+  const [editCat, setEditCat] = useState('');
+  const [editIdx, setEditIdx] = useState(-1);
+  const [editText, setEditText] = useState('');
 
-  function resetEditor() {
-    setTitle('');
-    setBody('');
-    setEditingIndex(null);
-    setShowEditor(false);
-  }
+  const obj = logs && typeof logs === 'object' ? logs : {};
 
-  function openNew() {
-    setTitle('');
-    setBody('');
-    setEditingIndex(null);
-    setShowEditor(true);
-  }
+  const categories = useMemo(() => {
+    const keys = Object.keys(obj || {});
+    // newest activity first
+    const scored = keys
+      .map((k) => {
+        const arr = Array.isArray(obj[k]) ? obj[k] : [];
+        const last = arr[0]?.timestamp || arr[arr.length - 1]?.timestamp || 0;
+        return { k, last };
+      })
+      .sort((a, b) => (b.last || 0) - (a.last || 0))
+      .map((x) => x.k);
 
-  function openEdit(index) {
-    const log = logs[index];
-    if (!log) return;
-    setTitle(log.title || '');
-    setBody(log.body || '');
-    setEditingIndex(index);
-    setShowEditor(true);
-  }
+    return scored.length ? scored : ['general'];
+  }, [logs]);
 
-  async function onSave() {
-    const trimmedTitle = title.trim();
-    const trimmedBody = body.trim();
+  const onAdd = () => {
+    const t = String(text || '').trim();
+    if (!t) return;
+    const c = String(cat || '').trim() || 'general';
+    if (typeof appendLog === 'function') appendLog(t, c);
+    setText('');
+  };
 
-    // ignore completely empty log
-    if (!trimmedTitle && !trimmedBody) {
-      resetEditor();
-      return;
-    }
-
-    const base = editingIndex != null ? logs[editingIndex] : null;
-    const newLog = {
-      title: trimmedTitle,
-      body: trimmedBody,
-      createdAt: base?.createdAt || Date.now(),
-      updatedAt: Date.now(),
-    };
-
-    let updated;
-    if (editingIndex != null) {
-      updated = [
-        ...logs.slice(0, editingIndex),
-        newLog,
-        ...logs.slice(editingIndex + 1),
-      ];
-    } else {
-      // new logs appear at the top
-      updated = [newLog, ...logs];
-    }
-
-    await saveLogs(updated);
-    resetEditor();
-  }
-
-  function deleteLog(index) {
-    const log = logs[index];
-    if (!log) return;
+  const openEntryMenu = (category, index) => {
     Alert.alert(
-      'Delete note?',
-      log.title ? `“${log.title}” will be removed.` : 'This note will be removed.',
+      'Log',
+      `${category}`,
       [
-        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Edit',
+          onPress: () => {
+            const arr = Array.isArray(obj[category]) ? obj[category] : [];
+            const entry = arr[index];
+            setEditCat(category);
+            setEditIdx(index);
+            setEditText(String(entry?.text || ''));
+            setEditOpen(true);
+          },
+        },
         {
           text: 'Delete',
           style: 'destructive',
-          onPress: async () => {
-            const next = [...logs];
-            next.splice(index, 1);
-            await saveLogs(next);
+          onPress: () => {
+            const next = { ...(obj || {}) };
+            const arr = Array.isArray(next[category]) ? [...next[category]] : [];
+            arr.splice(index, 1);
+            next[category] = arr;
+            if (typeof setLogs === 'function') setLogs(next);
           },
         },
-      ]
+        { text: 'Cancel', style: 'cancel' },
+      ],
+      { cancelable: true }
     );
-  }
+  };
 
-  const renderItem = ({ item, index }) => (
-    <TouchableOpacity
-      onPress={() => openEdit(index)}          // tap = edit
-      onLongPress={() => deleteLog(index)}    // long press = delete
-      style={styles.card}
-    >
-      <Text style={styles.cardTitle}>{item.title || 'Untitled'}</Text>
-      <Text
-        style={styles.cardBody}
-        numberOfLines={2}
-        ellipsizeMode="tail"
-      >
-        {item.body}
-      </Text>
-    </TouchableOpacity>
-  );
-
-  if (showEditor) {
-    return (
-      <View style={styles.container}>
-        <Text style={styles.editorTitle}>
-          {editingIndex != null ? 'Edit note' : 'New note'}
-        </Text>
-        <TextInput
-          placeholder="Title"
-          value={title}
-          onChangeText={setTitle}
-          style={styles.inputTitle}
-        />
-        <TextInput
-          placeholder="Write something..."
-          value={body}
-          onChangeText={setBody}
-          style={styles.inputBody}
-          multiline
-        />
-        <View style={styles.editorButtonsRow}>
-          <TouchableOpacity onPress={resetEditor} style={styles.cancelBtn}>
-            <Text style={styles.cancelText}>Cancel</Text>
-          </TouchableOpacity>
-          <TouchableOpacity onPress={onSave} style={styles.saveBtn}>
-            <Text style={styles.saveText}>
-              {editingIndex != null ? 'Save' : 'Add'}
-            </Text>
-          </TouchableOpacity>
-        </View>
-      </View>
-    );
-  }
+  const saveEdit = () => {
+    const t = String(editText || '').trim();
+    if (!t || editIdx < 0 || !editCat) {
+      setEditOpen(false);
+      return;
+    }
+    const next = { ...(obj || {}) };
+    const arr = Array.isArray(next[editCat]) ? [...next[editCat]] : [];
+    if (!arr[editIdx]) {
+      setEditOpen(false);
+      return;
+    }
+    arr[editIdx] = { ...arr[editIdx], text: t };
+    next[editCat] = arr;
+    if (typeof setLogs === 'function') setLogs(next);
+    setEditOpen(false);
+  };
 
   return (
-    <View style={styles.container}>
-      <View style={styles.topRow}>
-        <Text style={styles.title}>Notes & logs</Text>
-        <TouchableOpacity onPress={openNew} style={styles.addBtn}>
-          <Text style={styles.addBtnText}>+ New</Text>
+    <View style={{ flex: 1, padding: 12 }}>
+      <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 10 }}>
+        <Text style={{ fontSize: 18, fontWeight: '700', flex: 1 }}>Logs</Text>
+
+        <TouchableOpacity
+          onPress={() => setShowMemory(true)}
+          style={{
+            paddingHorizontal: 12,
+            paddingVertical: 8,
+            borderRadius: 999,
+            backgroundColor: 'rgba(255,255,255,0.08)',
+            borderWidth: 1,
+            borderColor: 'rgba(255,255,255,0.12)',
+          }}
+        >
+          <Text style={{ fontWeight: '600' }}>AI Memory</Text>
         </TouchableOpacity>
       </View>
 
-      {logs.length === 0 ? (
-        <Text style={styles.emptyText}>
-          Nothing here yet. Capture a thought, a dream, or a quick log.
-        </Text>
-      ) : (
-        <FlatList
-          data={logs}
-          keyExtractor={(_, i) => String(i)}
-          renderItem={renderItem}
-          contentContainerStyle={styles.listContainer}
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 8,
+          marginBottom: 10,
+        }}
+      >
+        <TextInput
+          value={text}
+          onChangeText={setText}
+          placeholder="Add a log..."
+          placeholderTextColor="rgba(255,255,255,0.45)"
+          style={{
+            flex: 1,
+            paddingHorizontal: 12,
+            paddingVertical: 10,
+            borderRadius: 14,
+            borderWidth: 1,
+            borderColor: 'rgba(255,255,255,0.10)',
+            backgroundColor: 'rgba(255,255,255,0.06)',
+            color: 'white',
+          }}
         />
-      )}
+        <TextInput
+          value={cat}
+          onChangeText={setCat}
+          placeholder="tag"
+          placeholderTextColor="rgba(255,255,255,0.45)"
+          style={{
+            width: 92,
+            paddingHorizontal: 10,
+            paddingVertical: 10,
+            borderRadius: 14,
+            borderWidth: 1,
+            borderColor: 'rgba(255,255,255,0.10)',
+            backgroundColor: 'rgba(255,255,255,0.06)',
+            color: 'white',
+          }}
+        />
+        <TouchableOpacity
+          onPress={onAdd}
+          style={{
+            paddingHorizontal: 14,
+            paddingVertical: 10,
+            borderRadius: 14,
+            backgroundColor: 'rgba(45,140,255,0.35)',
+            borderWidth: 1,
+            borderColor: 'rgba(45,140,255,0.45)',
+          }}
+        >
+          <Text style={{ fontWeight: '700' }}>Add</Text>
+        </TouchableOpacity>
+      </View>
+
+      <ScrollView style={{ flex: 1 }}>
+        {categories.map((k) => {
+          const arr = Array.isArray(obj[k]) ? obj[k] : [];
+          if (!arr.length) return null;
+          const items = [...arr].sort((a, b) => (b?.timestamp || 0) - (a?.timestamp || 0));
+          return (
+            <View
+              key={k}
+              style={{
+                marginBottom: 14,
+                borderRadius: 16,
+                borderWidth: 1,
+                borderColor: 'rgba(255,255,255,0.10)',
+                backgroundColor: 'rgba(255,255,255,0.04)',
+                overflow: 'hidden',
+              }}
+            >
+              <View
+                style={{
+                  paddingHorizontal: 12,
+                  paddingVertical: 10,
+                  borderBottomWidth: 1,
+                  borderBottomColor: 'rgba(255,255,255,0.08)',
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                }}
+              >
+                <Text style={{ fontWeight: '700', flex: 1 }}>{k}</Text>
+                <Text style={{ opacity: 0.6, fontSize: 12 }}>{items.length}</Text>
+              </View>
+              {items.slice(0, 60).map((e, idx) => (
+                <Pressable
+                  key={`${k}-${idx}-${e?.timestamp || idx}`}
+                  onLongPress={() => openEntryMenu(k, arr.indexOf(e))}
+                  style={{ paddingHorizontal: 12, paddingVertical: 10 }}
+                >
+                  <Text style={{ opacity: 0.65, fontSize: 12, marginBottom: 2 }}>
+                    {e?.timestamp ? formatTime(e.timestamp) : ''}
+                  </Text>
+                  <Text style={{ fontSize: 14 }}>{String(e?.text || '')}</Text>
+                </Pressable>
+              ))}
+            </View>
+          );
+        })}
+      </ScrollView>
+
+      <AIMemoryDebugModal
+        visible={showMemory}
+        onClose={() => setShowMemory(false)}
+        activeThreadId={activeThreadId}
+      />
+
+      <Modal visible={editOpen} transparent animationType="fade">
+        <View
+          style={{
+            flex: 1,
+            backgroundColor: 'rgba(0,0,0,0.55)',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: 16,
+          }}
+        >
+          <View
+            style={{
+              width: '100%',
+              borderRadius: 18,
+              borderWidth: 1,
+              borderColor: 'rgba(255,255,255,0.12)',
+              backgroundColor: 'rgba(20,20,30,0.95)',
+              padding: 12,
+            }}
+          >
+            <Text style={{ fontWeight: '700', marginBottom: 8 }}>Edit log</Text>
+            <Text style={{ opacity: 0.65, marginBottom: 8 }}>{editCat}</Text>
+            <TextInput
+              value={editText}
+              onChangeText={setEditText}
+              multiline
+              placeholder="Text"
+              placeholderTextColor="rgba(255,255,255,0.45)"
+              style={{
+                minHeight: 90,
+                paddingHorizontal: 12,
+                paddingVertical: 10,
+                borderRadius: 14,
+                borderWidth: 1,
+                borderColor: 'rgba(255,255,255,0.10)',
+                backgroundColor: 'rgba(255,255,255,0.06)',
+                color: 'white',
+              }}
+            />
+            <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 10, marginTop: 12 }}>
+              <TouchableOpacity onPress={() => setEditOpen(false)} style={{ padding: 10 }}>
+                <Text style={{ opacity: 0.75 }}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={saveEdit}
+                style={{
+                  paddingHorizontal: 14,
+                  paddingVertical: 10,
+                  borderRadius: 14,
+                  backgroundColor: 'rgba(45,140,255,0.35)',
+                  borderWidth: 1,
+                  borderColor: 'rgba(45,140,255,0.45)',
+                }}
+              >
+                <Text style={{ fontWeight: '700' }}>Save</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 }
-
-const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    paddingHorizontal: 12,
-    paddingTop: 8,
-  },
-  topRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    marginBottom: 8,
-  },
-  title: {
-    fontSize: 16,
-    fontWeight: '600',
-    color: '#111827',
-  },
-  addBtn: {
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 999,
-    borderWidth: 1,
-    borderColor: '#d1d5db',
-    backgroundColor: '#f9fafb',
-  },
-  addBtnText: {
-    fontSize: 13,
-    fontWeight: '500',
-    color: '#111827',
-  },
-  listContainer: {
-    paddingVertical: 4,
-    gap: 6,
-  },
-  card: {
-    paddingVertical: 8,
-    paddingHorizontal: 10,
-    borderRadius: 10,
-    borderWidth: 0.5,
-    borderColor: '#cbd5e1',
-    backgroundColor: '#fdfefe',
-  },
-  cardTitle: {
-    fontSize: 15,
-    fontWeight: '500',
-    marginBottom: 2,
-    color: '#0f172a',
-  },
-  cardBody: {
-    fontSize: 13,
-    color: '#4b5563',
-    lineHeight: 18,
-  },
-  emptyText: {
-    marginTop: 12,
-    fontSize: 13,
-    color: '#6b7280',
-  },
-
-  // editor
-  editorTitle: {
-    fontSize: 16,
-    fontWeight: '600',
-    marginBottom: 8,
-    color: '#111827',
-  },
-  inputTitle: {
-    borderWidth: 1,
-    borderColor: '#d1d5db',
-    borderRadius: 10,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-    fontSize: 15,
-    marginBottom: 8,
-    backgroundColor: '#f9fafb',
-  },
-  inputBody: {
-    borderWidth: 1,
-    borderColor: '#d1d5db',
-    borderRadius: 10,
-    paddingHorizontal: 10,
-    paddingVertical: 10,
-    fontSize: 14,
-    minHeight: 140,
-    textAlignVertical: 'top',
-    backgroundColor: '#f9fafb',
-  },
-  editorButtonsRow: {
-    flexDirection: 'row',
-    justifyContent: 'flex-end',
-    marginTop: 10,
-    gap: 8,
-  },
-  cancelBtn: {
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-  },
-  cancelText: {
-    fontSize: 13,
-    color: '#6b7280',
-  },
-  saveBtn: {
-    paddingHorizontal: 14,
-    paddingVertical: 8,
-    borderRadius: 999,
-    backgroundColor: '#2563eb',
-  },
-  saveText: {
-    fontSize: 13,
-    fontWeight: '600',
-    color: '#ffffff',
-  },
-});

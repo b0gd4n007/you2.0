@@ -102,7 +102,8 @@ export const quickTarget = {
 export const inferTargetDateFromText = (text) => {
   if (!text) return { ts: null, allDay: null };
   const raw = String(text);
-  const t = raw.toLowerCase();
+  // Normalize ordinal dates: "1st January" -> "1 January"
+  const t = raw.toLowerCase().replace(/\b(\d{1,2})(st|nd|rd|th)\b/g, '$1');
 
   const now = new Date();
 
@@ -121,7 +122,9 @@ export const inferTargetDateFromText = (text) => {
     dec:11, december:11,
   };
 
-  // Parse a time token. If no am/pm is present, assume PM.
+  // Parse a time token.
+  // - If no am/pm is present, assume PM (human bias).
+  // - Validate ranges so we don't treat day numbers like "25" as "25:00".
   const parseTime = (s) => {
     if (!s) return null;
     const x = String(s).toLowerCase().replace(/\./g,'').trim();
@@ -130,6 +133,17 @@ export const inferTargetDateFromText = (text) => {
     let h = parseInt(m[1], 10);
     const mins = m[2] ? parseInt(m[2], 10) : 0;
     const ampm = m[3] || null;
+
+    // Basic validation first.
+    if (Number.isNaN(h) || Number.isNaN(mins)) return null;
+    if (mins < 0 || mins > 59) return null;
+    if (ampm) {
+      // 12h clock
+      if (h < 1 || h > 12) return null;
+    } else {
+      // 24h-ish (but we later bias PM for 1..11)
+      if (h < 0 || h > 23) return null;
+    }
 
     if (ampm) {
       if (ampm === 'pm' && h < 12) h += 12;
@@ -203,6 +217,33 @@ export const inferTargetDateFromText = (text) => {
     return d;
   };
 
+  // If the text explicitly says "next <weekday>", treat it as the weekday in
+  // the *next* week when that weekday is still ahead in the current week.
+  // Example: on Wednesday, "next Thursday" should be 8 days ahead (not tomorrow).
+  // But on Friday, "next Thursday" is already the following week (6 days ahead),
+  // so we do NOT add an extra week.
+  const nextWeekdayExplicit = () => {
+    const m = t.match(/\bnext\s+(sunday|monday|tuesday|wednesday|thursday|friday|saturday)\b/i);
+    if (!m) return null;
+    const dayName = m[1].toLowerCase();
+    const days = ['sunday','monday','tuesday','wednesday','thursday','friday','saturday'];
+    const target = days.indexOf(dayName);
+    if (target === -1) return null;
+    const curr = now.getDay();
+
+    // Base diff to the next occurrence (could be 0..6)
+    let diff = (target - curr + 7) % 7;
+
+    // If the target weekday is still ahead in the same week (no wrap), push it one week out.
+    if (target > curr) diff += 7;
+    if (diff === 0) diff = 7; // safety: "next Monday" on Monday -> next week
+
+    const d = new Date(now);
+    d.setDate(d.getDate() + diff);
+    d.setHours(0, 0, 0, 0);
+    return d;
+  };
+
   // Find an explicit time mention. IMPORTANT: avoid treating day numbers like "25" as a time.
   // Accept:
   //  - 6pm / 6 pm / 6:30pm
@@ -216,9 +257,20 @@ export const inferTargetDateFromText = (text) => {
     // 24h time with colon
     m = str.match(/\b([01]?\d|2[0-3]):([0-5]\d)\b/);
     if (m) return m[0];
-    // contextual bare hour, only when preceded by at/by (prevents "25 january" -> 25 as time)
+    // contextual bare hour, only when preceded by at/by.
+    // Extra guard: if the token is immediately followed by a month name, it's almost certainly a DAY ("by 25 december").
     m = str.match(/\b(?:at|by)\s*(\d{1,2})(?::(\d{2}))?\b/);
-    if (m) return m[0].replace(/^(at|by)\s*/,'');
+    if (m) {
+      const token = m[0].replace(/^(at|by)\s*/, '');
+      const rest = str.slice((m.index || 0) + m[0].length);
+      const monthAfter = /^\s*(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)/i;
+      // If it's followed by a month, it's a day-of-month, not a time.
+      if (monthAfter.test(rest)) return null;
+      // Also refuse obviously invalid hours (25, 30, etc.).
+      const h = parseInt(m[1], 10);
+      if (Number.isNaN(h) || h < 0 || h > 23) return null;
+      return token;
+    }
     return null;
   };
   const timeToken = findTimeToken(t);
@@ -254,9 +306,10 @@ export const inferTargetDateFromText = (text) => {
   }
 
   // Weekday
+  const dNextExplicit = nextWeekdayExplicit();
   const wd = weekday();
-  if (wd) {
-    const d0 = computeNextWeekday(wd);
+  if (dNextExplicit || wd) {
+    const d0 = dNextExplicit || computeNextWeekday(wd);
     if (!d0) return { ts: null, allDay: null };
     if (time) {
       const d = new Date(d0);

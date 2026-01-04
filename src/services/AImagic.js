@@ -17,10 +17,16 @@ const API_URL = 'https://api.openai.com/v1/chat/completions';
 const MODEL = 'gpt-4o-mini';
 
 // TODO: move this out of code. For now keep it so it actually runs.
-const API_KEY = 
+
+// Safe extra exports so other services can reuse the same OpenAI config
+// without duplicating secrets in multiple files.
+export const OPENAI_API_KEY = API_KEY;
+export const OPENAI_API_URL = API_URL;
+export const OPENAI_DEFAULT_MODEL = MODEL;
+
 export async function askAIToEdit({ threads, instruction }) {
   // If you forgot to set the key, just don't even call the API
-  if (!API_KEY || API_KEY === 'YOUR_OPENAI_KEY_HERE') {
+  if (!API_KEY || API_KEY === ') {
     console.log('[AImagic] Missing API key, returning no instructions');
     return [];
   }

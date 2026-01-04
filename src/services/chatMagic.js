@@ -1,83 +1,277 @@
 // src/services/chatMagic.js
+import { loadProfileMemory, addProfileNote, getThreadSummary } from '../lib/aiMemoryStore';
+import { getThreadMessages, loadChatState } from '../lib/chatStorage';
+import { rankSnippets } from '../lib/retrieval';
+import { loadNotes } from '../lib/notes';
+import { loadLogs } from '../lib/logsStorage';
+import { OPENAI_API_KEY, OPENAI_API_URL, OPENAI_DEFAULT_MODEL } from './AImagic';
 
-const API_URL = 'https://api.openai.com/v1/chat/completions';
-const MODEL = 'gpt-4o'; // "chat brain", can change later
+const API_URL = OPENAI_API_URL;
+const MODEL = OPENAI_DEFAULT_MODEL || 'gpt-4o-mini';
+const API_KEY = OPENAI_API_KEY;
 
-// reuse same key as AImagic for now
-const API_KEY = 'YOUR_OPENAI_KEY_HERE';
+function safeLower(s) {
+  return String(s || '').toLowerCase();
+}
 
-export async function chatMagic({ threads, history, userText }) {
-  if (!API_KEY || API_KEY === 'YOUR_OPENAI_KEY_HERE') {
-    console.log('[chatMagic] Missing API key');
-    return { reply: "I can't reach the model right now.", task_instructions: [] };
+function normalizeTitle(s) {
+  return safeLower(s).replace(/\s+/g, ' ').trim();
+}
+
+function formatThreadTree(node, depth = 0) {
+  const pad = '  '.repeat(depth);
+  const out = [];
+  const title = String(node?.text ?? node?.title ?? '').trim();
+  if (title) out.push(`${pad}- ${title}`);
+
+  const steps = Array.isArray(node?.steps) ? node.steps : [];
+  for (const st of steps.slice(0, 80)) {
+    out.push(formatThreadTree(st, depth + 1));
+  }
+  return out.filter(Boolean).join('\n');
+}
+
+function pickRelevantTaskThread(threads, userText) {
+  // Accept either array-of-threads or the app's {baseline, execution, creative} structure.
+  const t = Array.isArray(threads)
+    ? threads
+    : ['execution', 'baseline', 'creative']
+        .flatMap((lvl) => (Array.isArray(threads?.[lvl]) ? threads[lvl] : []));
+  const q = normalizeTitle(userText);
+  let best = null;
+  let bestLen = 0;
+
+  for (const th of t) {
+    const title = String(th?.text ?? th?.title ?? '').trim();
+    if (!title) continue;
+    const key = normalizeTitle(title);
+    if (!key) continue;
+
+    // exact or substring match
+    if (q === key || q.includes(key)) {
+      if (key.length > bestLen) {
+        best = th;
+        bestLen = key.length;
+      }
+      continue;
+    }
+
+    // also match if user mentions a major word from the title (cheap heuristic)
+    const words = key.split(' ').filter(Boolean);
+    if (words.length >= 2) {
+      const hit = words.filter((w) => w.length >= 4 && q.includes(w)).length;
+      if (hit >= Math.min(2, words.length)) {
+        if (key.length > bestLen) {
+          best = th;
+          bestLen = key.length;
+        }
+      }
+    }
   }
 
-  const systemPrompt = `
-You are a sharp, grounded assistant helping someone manage their life.
+  return best;
+}
 
-1) Talk like a human, short and clear. Help them think, prioritise, and calm down.
-2) ALSO detect hidden tasks and structure.
+function shouldSaveToMemory(userText) {
+  const txt = String(userText || '').trim();
+  const lower = txt.toLowerCase();
 
-You must return ONLY valid JSON with this exact shape:
+  if (lower.startsWith('remember ')) return true;
 
-{
-  "reply": "what you say back in chat, as a short paragraph",
-  "task_instructions": [
-    {
-      "action": "add" | "delete" | "edit",
-      "type": "thread" | "step" | "substep",
-      "title": "string",
-      "old_title": "string or null",
-      "parent_title": "string or null",
-      "targetDate": null
+  // "save ..." only counts as memory if it explicitly mentions memory/fact/profile
+  if (lower.startsWith('save ')) {
+    return (
+      lower.includes('memory') ||
+      lower.includes('fact') ||
+      lower.includes('profile') ||
+      lower.startsWith('save the fact') ||
+      lower.startsWith('save to memory')
+    );
+  }
+
+  if (lower.startsWith('store ') && lower.includes('memory')) return true;
+  if (lower.startsWith('add to memory')) return true;
+
+  return false;
+}
+
+function extractMemoryPayload(userText) {
+  const txt = String(userText || '').trim();
+
+  // remove leading directive phrases
+  const cleaned = txt
+    .replace(/^remember\b[:\s-]*/i, '')
+    .replace(/^save to memory\b[:\s-]*/i, '')
+    .replace(/^add to memory\b[:\s-]*/i, '')
+    .replace(/^store (this|that|it)?\s*in memory\b[:\s-]*/i, '')
+    .replace(/^save the fact that\b[:\s-]*/i, '')
+    .replace(/^save\b[:\s-]*/i, '');
+
+  return cleaned.trim() || txt;
+}
+
+function flattenLogs(logsObj) {
+  const out = [];
+  const obj = logsObj && typeof logsObj === 'object' ? logsObj : {};
+  for (const [cat, arr] of Object.entries(obj)) {
+    if (!Array.isArray(arr)) continue;
+    for (const e of arr.slice(0, 50)) {
+      const text = String(e?.text || '').trim();
+      if (!text) continue;
+      out.push({ source: `log:${cat}`, text, ts: e?.timestamp || null });
     }
+  }
+  return out;
+}
+
+export async function chatMagic({ threads, history, userText, threadId = 'main' }) {
+  const user = String(userText || '').trim();
+  const id = String(threadId || 'main');
+
+  // --- Explicit memory saves (local, deterministic) --------------------------
+  if (shouldSaveToMemory(user)) {
+    const payload = extractMemoryPayload(user);
+    await addProfileNote(payload, { source: 'chat', threadId: id });
+    return {
+      reply: `Saved to memory: "${payload}"`,
+      task_instructions: [],
+    };
+  }
+
+  // --- Load durable memory + summaries --------------------------------------
+  const profile = await loadProfileMemory();
+  const { summary, updatedAt } = await getThreadSummary(id);
+
+  // --- Retrieve relevant snippets -------------------------------------------
+  // Pull from current thread AND older threads (so it can "remember yesterday").
+  let archive = [];
+  let allThreadsArchive = [];
+  try {
+    archive = await getThreadMessages(id);
+  } catch {
+    archive = [];
+  }
+  try {
+    const st = await loadChatState();
+    const entries = Object.entries(st?.threads || {});
+    for (const [tid, obj] of entries) {
+      const msgs = Array.isArray(obj?.messages) ? obj.messages : [];
+      for (const m of msgs.slice(-120)) {
+        const text = String(m?.content || '').trim();
+        if (!text) continue;
+        allThreadsArchive.push({ source: `chat:${tid}`, text, ts: m?.ts ?? null });
+      }
+    }
+  } catch {
+    allThreadsArchive = [];
+  }
+
+  // include current in-memory history if provided (can be more recent than storage)
+  const hist = Array.isArray(history)
+    ? history.map((m) => ({
+        role: m?.role === 'assistant' ? 'assistant' : 'user',
+        content: String(m?.content ?? m?.text ?? '').trim(),
+        ts: m?.ts ?? null,
+        source: 'history',
+      }))
+    : [];
+
+  const archiveItems = (Array.isArray(archive) ? archive : [])
+    .map((m) => ({
+      source: `chat:${id}`,
+      text: String(m?.content || '').trim(),
+      ts: m?.ts ?? null,
+    }))
+    .filter((x) => x.text);
+
+  const allArchiveItems = [...archiveItems, ...allThreadsArchive]
+    .filter((x) => x.text)
+    .slice(-800);
+
+  const notesList = await loadNotes().catch(() => []);
+  const noteItems = (Array.isArray(notesList) ? notesList : [])
+    .slice(0, 80)
+    .map((n) => ({
+      source: 'note',
+      text: `${String(n?.title || '').trim()}\n${String(n?.body || '').trim()}`.trim(),
+    }))
+    .filter((x) => x.text);
+
+  const logsObj = await loadLogs().catch(() => ({}));
+  const logItems = flattenLogs(logsObj);
+
+  const retrieved = rankSnippets(user, [...allArchiveItems, ...noteItems, ...logItems], 6);
+
+  // --- Task-tree context -----------------------------------------------------
+  const matchedThread = pickRelevantTaskThread(threads, user);
+  const matchedTreeText = matchedThread ? formatThreadTree(matchedThread) : '';
+
+  const topTitles = (Array.isArray(threads)
+    ? threads.map((t) => String(t?.text ?? t?.title ?? '').trim()).filter(Boolean)
+    : ['execution', 'baseline', 'creative'].flatMap((lvl) =>
+        (Array.isArray(threads?.[lvl]) ? threads[lvl] : [])
+          .map((t) => String(t?.text ?? t?.title ?? '').trim())
+          .filter(Boolean)
+      )
+  ).slice(0, 18);
+
+  // If no key, return a decent local reply (so app is usable offline)
+  if (!API_KEY || API_KEY === 'YOUR_OPENAI_KEY_HERE') {
+    const label = String(matchedThread?.text ?? matchedThread?.title ?? '').trim();
+    const hint = matchedThread
+      ? `I can't call the model right now, but here's what I see under "${label}":\n${matchedTreeText}`
+      : `I can't call the model right now. If you reference a thread by name, I can at least show its next steps.`;
+    return { reply: hint, task_instructions: [] };
+  }
+
+  // --- Build prompt ----------------------------------------------------------
+  const systemPrompt = `You are a sharp, grounded assistant helping someone manage their life in a task-based app.
+Output JSON only with this exact shape:
+{
+  "reply": string,
+  "task_instructions": [
+    { "action": "add"|"delete"|"edit"|"complete", "type": "thread"|"step"|"substep", "title": string, "old_title": string|null, "parent_title": string|null, "targetDate": null }
   ]
 }
 
 Rules:
-- "thread" = top-level item ("Boat", "Fix finances").
-- "step" = directly under a thread.
-- "substep" = under a step.
-- For now, only create tasks when it's obviously useful.
-- If you're not sure, put an empty array for "task_instructions".
-- Never mention JSON or instructions in "reply".
-- Always be concise and normal, not robotic.
+- Be concise, normal, not corporate.
+- Use the provided context: profile memory, thread summary, retrieved snippets, and task tree.
+- Only emit task_instructions when user clearly asked for task changes. Otherwise return [].
+- If the user asks for a "plan" and to save it into the task tree, you MUST propose concrete tasks
+  (usually 1 thread + 5-12 steps/substeps) and output them as task_instructions.
+- Don't hallucinate. If context is missing, say so.`;
 
-Example:
+  const contextBlock = `PROFILE MEMORY (durable):
+- projects: ${(profile.projects || []).join(', ')}
+- constraints: ${(profile.constraints || []).join(', ')}
+- recurring_context: ${(profile.recurring_context || []).join(', ')}
+- notes (recent): ${(profile.notes || []).slice(0, 5).map((n) => n.text).join(' | ')}
 
-User: "Man, the boat is stressing me. I need to fix the sink and the wiring, and also sort the bathroom floor this week. I’ve got like: measure, buy plywood, find a plumber, and probably order that connector."
+THREAD SUMMARY (${id}) ${updatedAt ? `(updated ${new Date(updatedAt).toLocaleString()})` : ''}:
+${summary || '(none yet)'}
 
-Possible output:
+TOP TASK THREADS:
+${topTitles.join(' | ')}
 
-{
-  "reply": "Okay, boat first. Sink, wiring, and floor are the three pillars. You don't need to fix the whole boat this week, just move each one a step: measure the floor, list what wiring you actually need, and decide on plumber vs DIY for the sink.",
-  "task_instructions": [
-    { "action": "add", "type": "thread",  "title": "Boat - Sink",           "old_title": null, "parent_title": null,          "targetDate": null },
-    { "action": "add", "type": "substep", "title": "Order connector",      "old_title": null, "parent_title": "Boat - Sink", "targetDate": null },
-    { "action": "add", "type": "thread",  "title": "Boat - Wiring",        "old_title": null, "parent_title": null,          "targetDate": null },
-    { "action": "add", "type": "thread",  "title": "Boat - Bathroom Floor","old_title": null, "parent_title": null,          "targetDate": null },
-    { "action": "add", "type": "substep", "title": "Measure floor area",   "old_title": null, "parent_title": "Boat - Bathroom Floor","targetDate": null },
-    { "action": "add", "type": "substep", "title": "Buy plywood",          "old_title": null, "parent_title": "Boat - Bathroom Floor","targetDate": null }
-  ]
-}
-  `.trim();
+${matchedThread ? `FOCUSED THREAD CONTEXT ("${String(matchedThread?.text ?? matchedThread?.title ?? '').trim()}"):
+${matchedTreeText}` : ''}
 
-  const historyLines = (history || [])
-    .map(msg => `${msg.role.toUpperCase()}: ${msg.content}`)
-    .join('\n');
+RETRIEVED SNIPPETS (may be relevant):
+${retrieved.map((r, i) => `${i + 1}) [${r.source}] ${r.text}`).join('\n') || '(none)'}`;
 
-  const userPrompt = `
-Conversation so far:
-${historyLines}
+  // We only send the last 20 messages to the model, but retrieval handled above.
+  const recent = hist
+    .filter((m) => m.content)
+    .slice(-20)
+    .map((m) => ({ role: m.role, content: m.content }));
 
-Current task tree (for context only):
-${JSON.stringify(threads || {}, null, 2)}
-
-User just said:
-"${userText}"
-
-Respond with JSON only.
-`.trim();
+  const messages = [
+    { role: 'system', content: systemPrompt },
+    { role: 'system', content: contextBlock },
+    ...recent,
+    { role: 'user', content: user },
+  ];
 
   try {
     const res = await fetch(API_URL, {
@@ -88,68 +282,37 @@ Respond with JSON only.
       },
       body: JSON.stringify({
         model: MODEL,
-        messages: [
-          { role: 'system', content: systemPrompt },
-          // you could send a few prior turns instead of a big blob later
-          { role: 'user', content: userPrompt },
-        ],
-        temperature: 0.4,
+        response_format: { type: 'json_object' },
+        messages,
       }),
     });
 
-    if (!res.ok) {
-      const txt = await res.text().catch(() => '');
-      console.log('[chatMagic] HTTP error', res.status, txt);
-      return { reply: 'Something broke on my side.', task_instructions: [] };
-    }
-
     const data = await res.json();
-    let content = data?.choices?.[0]?.message?.content || '{}';
+    const content = data?.choices?.[0]?.message?.content || '';
+    const parsed = JSON.parse(content);
 
-    content = content
-      .trim()
-      .replace(/^```json/i, '')
-      .replace(/^```/, '')
-      .replace(/```$/, '')
-      .trim();
+    const reply = String(parsed?.reply || '').trim() || 'Okay.';
+    const raw = Array.isArray(parsed?.task_instructions) ? parsed.task_instructions : [];
 
-    let parsed;
-    try {
-      parsed = JSON.parse(content);
-    } catch (e) {
-      console.log('[chatMagic] JSON parse failed, content:', content);
-      return { reply: 'I got confused trying to parse that.', task_instructions: [] };
-    }
+    const task_instructions = raw
+      .filter((x) => x && typeof x === 'object')
+      .map((ins) => {
+        const action =
+          ins.action === 'delete' || ins.action === 'edit' || ins.action === 'complete'
+            ? ins.action
+            : 'add';
+        const type = ins.type === 'step' || ins.type === 'substep' ? ins.type : 'thread';
+        const title = typeof ins.title === 'string' ? ins.title.trim() : '';
+        const old_title =
+          typeof ins.old_title === 'string' && ins.old_title.trim() ? ins.old_title.trim() : null;
+        const parent_title =
+          typeof ins.parent_title === 'string' && ins.parent_title.trim()
+            ? ins.parent_title.trim()
+            : null;
 
-    const reply =
-      typeof parsed.reply === 'string'
-        ? parsed.reply.trim()
-        : 'Okay.';
-
-    const task_instructions = Array.isArray(parsed.task_instructions)
-      ? parsed.task_instructions
-          .filter((x) => x && typeof x === 'object')
-          .map((ins) => ({
-            action:
-              ins.action === 'delete' || ins.action === 'edit'
-                ? ins.action
-                : 'add',
-            type:
-              ins.type === 'step' || ins.type === 'substep'
-                ? ins.type
-                : 'thread',
-            title: typeof ins.title === 'string' ? ins.title.trim() : '',
-            old_title:
-              typeof ins.old_title === 'string' && ins.old_title.trim()
-                ? ins.old_title.trim()
-                : null,
-            parent_title:
-              typeof ins.parent_title === 'string' && ins.parent_title.trim()
-                ? ins.parent_title.trim()
-                : null,
-            targetDate: null,
-          }))
-      : [];
+        return { action, type, title, old_title, parent_title, targetDate: null };
+      })
+      .filter((x) => x.title || x.old_title);
 
     return { reply, task_instructions };
   } catch (err) {

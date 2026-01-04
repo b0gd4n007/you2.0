@@ -13,6 +13,7 @@ import {
 } from 'react-native';
 import { loadNotes, saveNotes } from '../lib/notes';
 import { aiEdit } from '../lib/ai';
+import AIMemoryDebugModal from '../components/AIMemoryDebugModal';
 
 /**
  * A note-taking screen that allows the user to create, edit, search,
@@ -25,6 +26,7 @@ export default function LogsScreen() {
   const [notes, setNotes] = useState([]);
   const [query, setQuery] = useState('');
   const [editorOpen, setEditorOpen] = useState(false);
+  const [aiMemoryOpen, setAiMemoryOpen] = useState(false);
   const [current, setCurrent] = useState(null);
   const [draftTitle, setDraftTitle] = useState('');
   const [draftBody, setDraftBody] = useState('');
@@ -161,7 +163,22 @@ export default function LogsScreen() {
       behavior={Platform.OS === 'ios' ? 'padding' : undefined}
     >
       <View style={{ padding: 16, paddingTop: 18 }}>
-        <Text style={{ color: 'white', fontSize: 22, fontWeight: '800', marginBottom: 12 }}>Logs</Text>
+        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
+        <Text style={{ color: 'white', fontSize: 22, fontWeight: '800' }}>Logs</Text>
+        <TouchableOpacity
+          onPress={() => setAiMemoryOpen(true)}
+          style={{
+            paddingHorizontal: 12,
+            paddingVertical: 8,
+            borderRadius: 999,
+            borderWidth: 1,
+            borderColor: '#1E2A3A',
+            backgroundColor: '#111827',
+          }}
+        >
+          <Text style={{ color: '#AFC3E8', fontWeight: '800' }}>AI Memory</Text>
+        </TouchableOpacity>
+      </View>
         <View style={{ flexDirection: 'row', gap: 10 }}>
           <View
             style={{
@@ -354,6 +371,9 @@ export default function LogsScreen() {
           </ScrollView>
         </KeyboardAvoidingView>
       </Modal>
-    </KeyboardAvoidingView>
+    
+      <AIMemoryDebugModal visible={aiMemoryOpen} onClose={() => setAiMemoryOpen(false)} />
+
+</KeyboardAvoidingView>
   );
 }

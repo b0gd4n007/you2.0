@@ -28,13 +28,23 @@ export default function StepsList({
   moveByTree,
   moveToTopTree,
 }) {
-  // Visual separation by depth so it doesn't read like one endless shopping list.
-  const DEPTH_COLORS = ['#93c5fd', '#a7f3d0', '#fbcfe8', '#fde68a'];
+  // Subtle branch accent (not a rainbow). Keyed off the first child under the thread.
+  const BRANCH = [
+    { line: 'rgba(37,99,235,0.35)', wash: 'rgba(37,99,235,0.06)' }, // blue
+    { line: 'rgba(15,118,110,0.35)', wash: 'rgba(15,118,110,0.06)' }, // teal
+    { line: 'rgba(124,58,237,0.35)', wash: 'rgba(124,58,237,0.06)' }, // violet
+    { line: 'rgba(194,65,12,0.35)', wash: 'rgba(194,65,12,0.06)' }, // orange
+  ];
   if (!steps || !steps.length) return null;
 
   const StepRow = ({ step, currentPath, depth }) => {
     const isNested = currentPath.length > 1;
     const pathKey = currentPath.join('-');
+
+    // Branch index is the first step under the thread root.
+    // Thread path looks like: [threadIndex, branchIndex, ...]
+    const branchIndex = currentPath.length >= 2 ? currentPath[1] : 0;
+    const accent = BRANCH[Math.abs(branchIndex) % BRANCH.length];
 
     const renderLeft = () => (
       <View style={styles.swipeLeft}>
@@ -72,10 +82,10 @@ export default function StepsList({
               : null,
             {
               marginLeft: depth * 10,
-              borderLeftWidth: depth > 0 ? 3 : 0,
-              borderLeftColor: depth > 0 ? DEPTH_COLORS[depth % DEPTH_COLORS.length] : 'transparent',
-              // Slight background lift for nested items
-              backgroundColor: depth > 0 ? '#f8fafc' : undefined,
+              // Keep the hierarchy readable but subtle.
+              borderLeftWidth: 3,
+              borderLeftColor: accent.line,
+              backgroundColor: depth > 0 ? accent.wash : undefined,
             },
           ]}
         >
@@ -125,33 +135,35 @@ export default function StepsList({
                     <Text style={styles.timestamp}>
                       created {formatDate(step.timestamp)}
                     </Text>
-                    {!!step.completeBy && (
-  <View style={styles.dateChip}>
-    <Text style={styles.dateChipText}>
-      {!step.completeByAllDay &&
-      (new Date(step.completeBy).getHours() !== 0 ||
-        new Date(step.completeBy).getMinutes() !== 0)
-        ? `⏳ By ${new Date(step.completeBy).toLocaleDateString(undefined, {
-            weekday: 'short',
-          })} · ${new Date(step.completeBy).toLocaleTimeString([], {
-            hour: '2-digit',
-            minute: '2-digit',
-          })}`
-        : `⏳ By ${formatDate(step.completeBy)}`}
-    </Text>
-  </View>
-)}
+                    {typeof step.targetDate === 'number' && (
+                      <View style={styles.dateChip}>
+                        <Text style={styles.dateChipText}>
+                          {!step.targetAllDay &&
+                          (new Date(step.targetDate).getHours() !== 0 ||
+                            new Date(step.targetDate).getMinutes() !== 0)
+                            ? `🕒 ${new Date(step.targetDate).toLocaleDateString(undefined, {
+                                weekday: 'short',
+                              })} · ${new Date(step.targetDate).toLocaleTimeString([], {
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })}`
+                            : `🕒 ${formatDate(step.targetDate)}`}
+                        </Text>
+                      </View>
+                    )}
 
-                    {!!step.completeBy && (
+                    {typeof step.completeBy === 'number' && (
                       <View style={styles.dateChip}>
                         <Text style={styles.dateChipText}>
                           {!step.completeByAllDay &&
                           (new Date(step.completeBy).getHours() !== 0 ||
                             new Date(step.completeBy).getMinutes() !== 0)
-                            ? `⏳ By ${new Date(step.completeBy).toLocaleTimeString(
-                                [],
-                                { hour: '2-digit', minute: '2-digit' }
-                              )}`
+                            ? `⏳ By ${new Date(step.completeBy).toLocaleDateString(undefined, {
+                                weekday: 'short',
+                              })} · ${new Date(step.completeBy).toLocaleTimeString([], {
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })}`
                             : `⏳ By ${formatDate(step.completeBy)}`}
                         </Text>
                       </View>
